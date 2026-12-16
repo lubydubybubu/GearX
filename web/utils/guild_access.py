@@ -77,25 +77,34 @@ async def refresh_session_guilds(
 ) -> List[Dict[str, Any]]:
     """
     세션의 관리 가능 길드 목록을 주기적으로 Discord에서 다시 확인한다.
-    토큰이 만료/회수되면 세션을 비우고 403을 반환한다.
+    재확인 시점이 되면 반드시 성공해야 한다(fail closed):
+    - 토큰이 없거나 401이면 세션을 비우고 403
+    - 시간 초과·네트워크·기타 오류면 이전 권한을 쓰지 않고 503
     """
     session = request.session
-    guilds = filter_manageable(session.get("guilds") or [], target_guild_id)
-    token_data = session.get("token")
     checked_at = session.get("guilds_checked_at") or 0
-    if token_data and (force or time.time() - checked_at >= GUILD_RECHECK_SECONDS):
-        try:
-            guilds = await fetch_manageable_guilds(oauth_client, token_data, target_guild_id)
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 401:
-                session.clear()
-                raise HTTPException(status_code=403, detail="다시 로그인해 주세요.")
-            log.warning("Failed to refresh guild permissions: %s", exc)
-        except httpx.HTTPError as exc:
-            log.warning("Failed to refresh guild permissions: %s", exc)
-        else:
-            session["guilds_checked_at"] = time.time()
+    if not force and time.time() - checked_at < GUILD_RECHECK_SECONDS:
+        guilds = filter_manageable(session.get("guilds") or [], target_guild_id)
+        session["guilds"] = guilds
+        return guilds
+
+    token_data = session.get("token")
+    if not token_data or not token_data.get("access_token"):
+        session.clear()
+        raise HTTPException(status_code=403, detail="다시 로그인해 주세요.")
+    try:
+        guilds = await fetch_manageable_guilds(oauth_client, token_data, target_guild_id)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 401:
+            session.clear()
+            raise HTTPException(status_code=403, detail="다시 로그인해 주세요.")
+        log.warning("Failed to refresh guild permissions: %s", exc)
+        raise HTTPException(status_code=503, detail="Discord 권한 확인에 실패했습니다. 잠시 후 다시 시도해 주세요.")
+    except Exception as exc:  # 시간 초과 포함: 오래된 권한으로 계속 진행하지 않는다.
+        log.warning("Failed to refresh guild permissions: %r", exc)
+        raise HTTPException(status_code=503, detail="Discord 권한 확인에 실패했습니다. 잠시 후 다시 시도해 주세요.")
     session["guilds"] = guilds
+    session["guilds_checked_at"] = time.time()
     return guilds
 
 

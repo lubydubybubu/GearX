@@ -138,16 +138,14 @@ async def sse_events(
     loop = asyncio.get_running_loop()
 
     async def recheck_allowed() -> set[int]:
-        if not token_data:
-            return allowed
+        # 재확인에 실패하면(토큰 없음, 401, 시간 초과, 기타 오류) 스트림을 닫는다(fail closed).
+        if not token_data or not token_data.get("access_token"):
+            return set()
         try:
             fresh = await fetch_manageable_guilds(oauth_client, token_data, app_config.target_guild_id)
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 401:
-                return set()
-            return allowed
-        except httpx.HTTPError:
-            return allowed
+        except Exception as exc:
+            log.info("SSE guild permission recheck failed: %r", exc)
+            return set()
         return {int(g["id"]) for g in fresh}
 
     async def event_generator():
@@ -171,6 +169,13 @@ async def sse_events(
                 try:
                     # Wait for message with timeout
                     message = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    # 대기 중 재확인 시점이 지났다면 전달 전에 다시 확인한다.
+                    if loop.time() >= next_check:
+                        allowed = await recheck_allowed()
+                        next_check = loop.time() + GUILD_RECHECK_SECONDS
+                        if not allowed:
+                            log.info("SSE client lost guild access; closing stream")
+                            break
                     if _event_guild_id(message) not in allowed:
                         continue
                     log.debug("SSE sending message: %s", message[:100])

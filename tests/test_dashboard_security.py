@@ -5,6 +5,7 @@ import json
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
@@ -227,3 +228,92 @@ def test_config_has_no_hardcoded_session_secret(monkeypatch):
     cfg = config.load_config()
     with pytest.raises(RuntimeError):
         validate_session_secret(cfg.dashboard.session_secret)
+
+
+# --- 권한 재확인 실패 시 fail closed ---
+
+import httpx  # noqa: E402
+
+from web.utils import guild_access  # noqa: E402
+
+
+def _timeout_error():
+    return httpx.ReadTimeout("timed out")
+
+
+def _server_error():
+    req = httpx.Request("GET", "https://discord.test/api/users/@me/guilds")
+    return httpx.HTTPStatusError("503", request=req, response=httpx.Response(503, request=req))
+
+
+class FailingOAuthClient(FakeOAuthClient):
+    def __init__(self, guilds, error_factory):
+        super().__init__(guilds)
+        self.error_factory = error_factory
+        self.fail = True
+
+    async def fetch_guilds(self, token):
+        if self.fail:
+            raise self.error_factory()
+        return list(self.guilds)
+
+
+@pytest.mark.parametrize("error_factory", [_timeout_error, _server_error, lambda: RuntimeError("boom")])
+def test_recheck_failure_denies_writes_and_reads(client, services, monkeypatch, error_factory):
+    _, logs = services
+    failing = FailingOAuthClient(USER_GUILDS, error_factory)
+    client.app.state.oauth_client = failing
+    monkeypatch.setattr(guild_access, "GUILD_RECHECK_SECONDS", 0)
+
+    before = _points(logs, MY_GUILD)
+    resp = client.post(
+        f"/guilds/{MY_GUILD}/users/adjust",
+        data={"user_id": 7, "delta": 100},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 503
+    assert _points(logs, MY_GUILD) == before
+    assert client.get(f"/guilds/{MY_GUILD}?tab=users").status_code == 503
+    assert client.get(f"/guilds/{MY_GUILD}?tab=logs").status_code == 503
+    assert client.get("/events").status_code == 503
+
+    # 재확인이 다시 성공하면 정상 동작으로 돌아온다.
+    failing.fail = False
+    assert client.get(f"/guilds/{MY_GUILD}?tab=settings").status_code == 200
+
+
+def test_recheck_without_token_is_denied():
+    session = {"user": {"id": "42"}, "guilds": USER_GUILDS, "guilds_checked_at": 0}
+    request = Request({"type": "http", "method": "GET", "path": "/", "headers": [], "session": session})
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(guild_access.refresh_session_guilds(request, FakeOAuthClient(USER_GUILDS)))
+    assert exc_info.value.status_code == 403
+    assert "user" not in session
+
+
+@pytest.mark.parametrize("error_factory", [_timeout_error, _server_error])
+def test_sse_closes_when_recheck_fails(services, monkeypatch, error_factory):
+    store, logs = services
+    app = create_app(_app_config(), store, logs)
+    oauth = FailingOAuthClient(USER_GUILDS, error_factory)
+    app.state.oauth_client = oauth
+    # 연결 시점에는 권한이 확인된 상태, 스트림 중 재확인은 실패
+    session = {"user": {"id": "42"}, "guilds": USER_GUILDS, "token": {"access_token": "at"}, "guilds_checked_at": 9e18}
+    monkeypatch.setattr(dashboard, "GUILD_RECHECK_SECONDS", 0)
+
+    async def run():
+        request = _fake_request(app, session, disconnect_after=10)
+        response = await dashboard.sse_events(request, oauth, app.state.config, user=session["user"])
+        body = response.body_iterator
+        first = asyncio.ensure_future(body.__anext__())
+        await asyncio.sleep(0)
+        await event_hub.publish("new_log", {"guild_id": MY_GUILD, "user_id": 1, "reason": "r", "details": "secret"})
+        try:
+            chunk = await asyncio.wait_for(first, timeout=5)
+        except StopAsyncIteration:
+            return None
+        await body.aclose()
+        return chunk
+
+    assert asyncio.run(run()) is None
