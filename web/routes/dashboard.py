@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 import logging
 from typing import Any, Dict, Optional
 
@@ -17,6 +18,7 @@ from bot.services.log_service import SpamLogService
 from config import AppConfig
 from web.utils.discord_oauth import DiscordOAuthClient
 from web.utils.event_hub import event_hub
+from web.utils.guild_access import GUILD_RECHECK_SECONDS, fetch_manageable_guilds, find_guild, refresh_session_guilds
 
 router = APIRouter(tags=["dashboard"])
 log = logging.getLogger(__name__)
@@ -51,13 +53,20 @@ def require_session_user(request: Request) -> Dict[str, Any]:
     return user
 
 
-def _ensure_guild_access(request: Request, guild_id: int) -> Dict[str, Any]:
-    guilds = request.session.get("guilds") or []
-    for guild in guilds:
-        if int(guild["id"]) == guild_id:
-            return guild
-    # 세션에 없더라도 수동 추가된 길드는 통과시킨다.
-    return {"id": guild_id}
+async def _manageable_guilds(request: Request) -> list[Dict[str, Any]]:
+    return await refresh_session_guilds(
+        request,
+        request.app.state.oauth_client,
+        request.app.state.config.target_guild_id,
+    )
+
+
+async def _ensure_guild_access(request: Request, guild_id: int) -> Dict[str, Any]:
+    """사용자가 Discord에서 관리 권한을 가진 길드만 허용하고, 아니면 403."""
+    guild = find_guild(await _manageable_guilds(request), guild_id)
+    if guild is None:
+        raise HTTPException(status_code=403, detail="이 서버를 관리할 권한이 없습니다.")
+    return dict(guild)
 
 
 async def _fetch_guild_text_channels(
@@ -84,6 +93,19 @@ async def _fetch_guild_text_channels(
     return text_channels
 
 
+async def _ensure_channel_in_guild(guild_id: int, channel_id: int, oauth_client: DiscordOAuthClient) -> None:
+    """봇이 다른 서버 채널로 메시지를 보내지 않도록 채널이 해당 길드 소속인지 확인한다."""
+    if not oauth_client.bot_token:
+        raise HTTPException(status_code=500, detail="봇 토큰이 설정되어 있지 않습니다.")
+    try:
+        channels = await _fetch_guild_text_channels(guild_id, oauth_client, oauth_client.bot_token)
+    except Exception as exc:
+        log.warning("Failed to fetch channels for guild %s: %s", guild_id, exc)
+        raise HTTPException(status_code=502, detail="채널 목록을 확인하지 못했습니다.")
+    if str(channel_id) not in {ch["id"] for ch in channels}:
+        raise HTTPException(status_code=400, detail="이 서버의 텍스트 채널이 아닙니다.")
+
+
 def _resolve_timezone(tz_name: str) -> dt.tzinfo:
     try:
         return ZoneInfo(tz_name)
@@ -93,11 +115,45 @@ def _resolve_timezone(tz_name: str) -> dt.tzinfo:
         return dt.timezone(dt.timedelta(hours=offset))
 
 
+def _event_guild_id(message: str) -> Optional[int]:
+    try:
+        return int(json.loads(message)["data"]["guild_id"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 @router.get("/events")
-async def sse_events(request: Request):
-    """Server-Sent Events endpoint for real-time updates."""
+async def sse_events(
+    request: Request,
+    oauth_client: DiscordOAuthClient = Depends(get_oauth_client),
+    app_config: AppConfig = Depends(get_app_config),
+    user=Depends(require_session_user),
+):
+    """Server-Sent Events endpoint for real-time updates (관리 가능한 길드 이벤트만 전달)."""
+    guilds = await _manageable_guilds(request)
+    allowed = {int(g["id"]) for g in guilds}
+    if not allowed:
+        raise HTTPException(status_code=403, detail="관리 가능한 서버가 없습니다.")
+    token_data = dict(request.session.get("token") or {})
+    loop = asyncio.get_running_loop()
+
+    async def recheck_allowed() -> set[int]:
+        if not token_data:
+            return allowed
+        try:
+            fresh = await fetch_manageable_guilds(oauth_client, token_data, app_config.target_guild_id)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 401:
+                return set()
+            return allowed
+        except httpx.HTTPError:
+            return allowed
+        return {int(g["id"]) for g in fresh}
+
     async def event_generator():
+        nonlocal allowed
         queue = event_hub.subscribe()
+        next_check = loop.time() + GUILD_RECHECK_SECONDS
         log.debug("SSE client connected")
         try:
             while True:
@@ -105,9 +161,18 @@ async def sse_events(request: Request):
                 if await request.is_disconnected():
                     log.debug("SSE client disconnected")
                     break
+                # 권한이 회수되면 연결을 끊는다.
+                if loop.time() >= next_check:
+                    allowed = await recheck_allowed()
+                    next_check = loop.time() + GUILD_RECHECK_SECONDS
+                    if not allowed:
+                        log.info("SSE client lost guild access; closing stream")
+                        break
                 try:
                     # Wait for message with timeout
                     message = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    if _event_guild_id(message) not in allowed:
+                        continue
                     log.debug("SSE sending message: %s", message[:100])
                     yield f"data: {message}\n\n"
                 except asyncio.TimeoutError:
@@ -123,7 +188,6 @@ async def sse_events(request: Request):
             "Cache-Control": "no-cache, no-store, must-revalidate",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
-            "Access-Control-Allow-Origin": "*",
         }
     )
 
@@ -139,22 +203,10 @@ async def add_guild(
     """
     Allow manual registration of a guild ID that the bot is already in.
     This creates a default config row if missing and redirects to its settings tab.
+    Only guilds the user can manage on Discord are accepted.
     """
+    await _ensure_guild_access(request, guild_id)
     config_store.get_or_create(guild_id)
-    guilds = request.session.get("guilds") or []
-    exists = any(int(g["id"]) == guild_id for g in guilds)
-    guild_name = None
-    if oauth_client.bot_token:
-        info = await oauth_client.fetch_guild(guild_id, oauth_client.bot_token)
-        if info and "name" in info:
-            guild_name = info["name"]
-    if not exists:
-        guilds.append({"id": str(guild_id), "name": guild_name or f"Guild {guild_id}"})
-    else:
-        for g in guilds:
-            if int(g["id"]) == guild_id and guild_name:
-                g["name"] = guild_name
-    request.session["guilds"] = guilds
     return RedirectResponse(f"/guilds/{guild_id}?tab=settings", status_code=303)
 
 
@@ -165,10 +217,8 @@ async def delete_guild(
     config_store: GuildConfigStore = Depends(get_config_store),
     user=Depends(require_session_user),
 ):
+    await _ensure_guild_access(request, guild_id)
     config_store.delete_guild(guild_id)
-    guilds = request.session.get("guilds") or []
-    guilds = [g for g in guilds if int(g.get("id", 0)) != guild_id]
-    request.session["guilds"] = guilds
     return RedirectResponse("/guilds/manage", status_code=303)
 
 
@@ -182,7 +232,7 @@ async def adjust_user_points(
     log_service: SpamLogService = Depends(get_log_service),
     user=Depends(require_session_user),
 ):
-    _ensure_guild_access(request, guild_id)
+    await _ensure_guild_access(request, guild_id)
     log_service.log_violation(
         guild_id=guild_id,
         user_id=user_id,
@@ -203,9 +253,10 @@ async def manage_guilds(
     oauth_client: DiscordOAuthClient = Depends(get_oauth_client),
     user=Depends(require_session_user),
 ):
-    configs = list(config_store.list_all())
+    session_guilds = {int(g["id"]): g.get("name") for g in await _manageable_guilds(request)}
+    # 관리 권한이 있는 길드의 설정만 노출한다.
+    configs = [cfg for cfg in config_store.list_all() if cfg.guild_id in session_guilds]
     total = len(configs)
-    session_guilds = {int(g["id"]): g.get("name") for g in (request.session.get("guilds") or []) if "id" in g}
     first_session_guild = next(iter(session_guilds.keys()), None)
     bot_token = oauth_client.bot_token or ""
     names: Dict[int, str] = {}
@@ -229,11 +280,10 @@ async def manage_guilds(
         names[gid] = name or f"Guild {gid}"
 
     # 세션 길드 이름도 최신화
-    updated_session = []
-    for gid, current in session_guilds.items():
-        updated_session.append({"id": str(gid), "name": names.get(gid, current or f"Guild {gid}")})
-    if updated_session:
-        request.session["guilds"] = updated_session
+    for g in request.session.get("guilds") or []:
+        gid = int(g["id"])
+        if gid in names:
+            g["name"] = names[gid]
     return templates.TemplateResponse(
         "guild_manage.html",
         {
@@ -283,17 +333,15 @@ async def index(
             },
         )
 
-    # 세션에 있는 길드에서 선택된 길드 찾기
+    # 관리 권한이 있는 길드만 대상으로 선택한다.
+    guilds = await _manageable_guilds(request)
     all_guilds_map: Dict[int, Dict[str, Any]] = {}
-    for cfg in config_store.list_all():
-        all_guilds_map[cfg.guild_id] = {"id": cfg.guild_id, "name": None}
     for g in guilds:
-        if "id" in g:
-            gid = int(g["id"])
-            all_guilds_map[gid] = {"id": gid, "name": g.get("name")}
+        gid = int(g["id"])
+        all_guilds_map[gid] = {"id": gid, "name": g.get("name")}
 
-    if selected_id not in all_guilds_map and all_guilds_map:
-        selected_id = next(iter(all_guilds_map.keys()))
+    if selected_id not in all_guilds_map:
+        selected_id = next(iter(all_guilds_map.keys()), None)
     if selected_id:
         request.session["selected_guild_id"] = selected_id
 
@@ -354,7 +402,7 @@ async def guild_detail(
     user=Depends(require_session_user),
     tab: str = Query("settings"),
 ):
-    guild = _ensure_guild_access(request, guild_id)
+    guild = await _ensure_guild_access(request, guild_id)
     guild_name = guild.get("name")
     settings = config_store.get_or_create(guild_id)
     bot_token = oauth_client.bot_token or ""
@@ -449,7 +497,7 @@ async def guild_exceptions(
     config_store: GuildConfigStore = Depends(get_config_store),
     user=Depends(require_session_user),
 ):
-    _ensure_guild_access(request, guild_id)
+    await _ensure_guild_access(request, guild_id)
     return RedirectResponse(f"/guilds/{guild_id}?tab=exceptions", status_code=303)
 
 
@@ -462,7 +510,7 @@ async def update_exceptions(
     config_store: GuildConfigStore = Depends(get_config_store),
     user=Depends(require_session_user),
 ):
-    _ensure_guild_access(request, guild_id)
+    await _ensure_guild_access(request, guild_id)
     settings = config_store.get_or_create(guild_id)
     keywords = list(settings.exception_keywords)
     if add_keyword.strip():
@@ -487,7 +535,7 @@ async def update_guild_settings(
     config_store: GuildConfigStore = Depends(get_config_store),
     user=Depends(require_session_user),
 ):
-    _ensure_guild_access(request, guild_id)
+    await _ensure_guild_access(request, guild_id)
     keywords = [part.strip() for part in exception_keywords.split(",") if part.strip()]
     config_store.update_settings(
         guild_id,
@@ -509,15 +557,17 @@ async def update_currency_settings(
     enabled: bool = Form(False),
     channel_id: str = Form(""),
     config_store: GuildConfigStore = Depends(get_config_store),
+    oauth_client: DiscordOAuthClient = Depends(get_oauth_client),
     user=Depends(require_session_user),
 ):
-    _ensure_guild_access(request, guild_id)
+    await _ensure_guild_access(request, guild_id)
     clean_channel: int | None = None
     if channel_id.strip():
         try:
             clean_channel = int(channel_id.strip())
         except ValueError:
             raise HTTPException(status_code=400, detail="채널 ID가 올바르지 않습니다.")
+        await _ensure_channel_in_guild(guild_id, clean_channel, oauth_client)
     config_store.update_settings(
         guild_id,
         currency_report_enabled=enabled,
@@ -533,9 +583,10 @@ async def test_currency_report(
     channel_id: str = Form(""),
     config_store: GuildConfigStore = Depends(get_config_store),
     app_config: AppConfig = Depends(get_app_config),
+    oauth_client: DiscordOAuthClient = Depends(get_oauth_client),
     user=Depends(require_session_user),
 ):
-    _ensure_guild_access(request, guild_id)
+    await _ensure_guild_access(request, guild_id)
     settings = config_store.get_or_create(guild_id)
     override_channel: int | None = None
     if channel_id.strip():
@@ -546,6 +597,7 @@ async def test_currency_report(
     target_channel = override_channel or settings.currency_report_channel_id or app_config.currency_report.channel_id
     if not target_channel:
         raise HTTPException(status_code=400, detail="전송할 채널이 설정되어 있지 않습니다.")
+    await _ensure_channel_in_guild(guild_id, target_channel, oauth_client)
     reporter = CurrencyReporter(app_config.currency_report)
     report = await reporter.build_report()
     if not report:
