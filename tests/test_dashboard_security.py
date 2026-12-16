@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -292,28 +293,98 @@ def test_recheck_without_token_is_denied():
     assert "user" not in session
 
 
-@pytest.mark.parametrize("error_factory", [_timeout_error, _server_error])
-def test_sse_closes_when_recheck_fails(services, monkeypatch, error_factory):
+def _sse_setup(services, error_factory, checked_at):
     store, logs = services
     app = create_app(_app_config(), store, logs)
     oauth = FailingOAuthClient(USER_GUILDS, error_factory)
+    oauth.fail = False
     app.state.oauth_client = oauth
-    # 연결 시점에는 권한이 확인된 상태, 스트림 중 재확인은 실패
-    session = {"user": {"id": "42"}, "guilds": USER_GUILDS, "token": {"access_token": "at"}, "guilds_checked_at": 9e18}
-    monkeypatch.setattr(dashboard, "GUILD_RECHECK_SECONDS", 0)
+    session = {
+        "user": {"id": "42"},
+        "guilds": USER_GUILDS,
+        "token": {"access_token": "at"},
+        "guilds_checked_at": checked_at,
+    }
+    return app, oauth, session
+
+
+async def _open_stream(app, oauth, session):
+    request = _fake_request(app, session, disconnect_after=1000)
+    response = await dashboard.sse_events(request, oauth, app.state.config, user=session["user"])
+    body = response.body_iterator
+    first = asyncio.ensure_future(body.__anext__())
+    await asyncio.sleep(0.05)
+    return body, first
+
+
+async def _next_data(body, first):
+    """다음 data 청크(하트비트 무시). 스트림이 닫히면 None."""
+    try:
+        chunk = await asyncio.wait_for(first, timeout=3)
+        while not chunk.startswith("data: "):
+            chunk = await asyncio.wait_for(body.__anext__(), timeout=3)
+    except StopAsyncIteration:
+        return None
+    await body.aclose()
+    return chunk
+
+
+@pytest.mark.parametrize("error_factory", [_timeout_error, _server_error])
+def test_sse_opened_just_before_deadline_stops_after_failed_recheck(services, error_factory):
+    """확인 후 299.8초에 연결한 스트림은 300초에 재확인해야 하며, 실패하면 로그를 전달하지 않는다."""
+    checked_at = time.time() - guild_access.GUILD_RECHECK_SECONDS + 0.2
+    app, oauth, session = _sse_setup(services, error_factory, checked_at)
 
     async def run():
-        request = _fake_request(app, session, disconnect_after=10)
-        response = await dashboard.sse_events(request, oauth, app.state.config, user=session["user"])
-        body = response.body_iterator
-        first = asyncio.ensure_future(body.__anext__())
-        await asyncio.sleep(0)
+        body, first = await _open_stream(app, oauth, session)
+        await asyncio.sleep(0.3)  # 세션의 재확인 기한이 지남
+        oauth.fail = True
+        # 같은 세션의 HTTP 요청도 재확인 실패로 503
+        request = Request({"type": "http", "method": "GET", "path": "/", "headers": [], "session": session})
+        with pytest.raises(HTTPException) as exc_info:
+            await guild_access.refresh_session_guilds(request, oauth)
+        assert exc_info.value.status_code == 503
         await event_hub.publish("new_log", {"guild_id": MY_GUILD, "user_id": 1, "reason": "r", "details": "secret"})
-        try:
-            chunk = await asyncio.wait_for(first, timeout=5)
-        except StopAsyncIteration:
-            return None
-        await body.aclose()
-        return chunk
+        return await _next_data(body, first)
 
     assert asyncio.run(run()) is None
+
+
+@pytest.mark.parametrize("error_factory", [_timeout_error, _server_error])
+def test_failed_session_recheck_closes_open_streams_immediately(services, error_factory):
+    """스트림 자체의 기한 전이라도 같은 세션의 재확인이 실패하면 즉시 닫힌다."""
+    app, oauth, session = _sse_setup(services, error_factory, time.time())
+
+    async def run():
+        body, first = await _open_stream(app, oauth, session)
+        oauth.fail = True
+        request = Request({"type": "http", "method": "GET", "path": "/", "headers": [], "session": session})
+        with pytest.raises(HTTPException) as exc_info:
+            await guild_access.refresh_session_guilds(request, oauth, force=True)
+        assert exc_info.value.status_code == 503
+        await event_hub.publish("new_log", {"guild_id": MY_GUILD, "user_id": 1, "reason": "r", "details": "secret"})
+        return await _next_data(body, first)
+
+    assert asyncio.run(run()) is None
+
+
+def test_sse_still_delivers_when_recheck_succeeds(services):
+    checked_at = time.time() - guild_access.GUILD_RECHECK_SECONDS + 0.2
+    app, oauth, session = _sse_setup(services, _timeout_error, checked_at)
+
+    async def run():
+        body, first = await _open_stream(app, oauth, session)
+        await asyncio.sleep(0.3)
+        await event_hub.publish("new_log", {"guild_id": MY_GUILD, "user_id": 1, "reason": "r", "details": "d"})
+        return await _next_data(body, first)
+
+    chunk = asyncio.run(run())
+    assert chunk is not None and json.loads(chunk[len("data: "):])["data"]["guild_id"] == MY_GUILD
+
+
+def test_missing_token_denied_even_with_fresh_cache():
+    session = {"user": {"id": "42"}, "guilds": USER_GUILDS, "guilds_checked_at": time.time()}
+    request = Request({"type": "http", "method": "GET", "path": "/", "headers": [], "session": session})
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(guild_access.refresh_session_guilds(request, FakeOAuthClient(USER_GUILDS)))
+    assert exc_info.value.status_code == 403

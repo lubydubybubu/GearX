@@ -6,9 +6,11 @@ Discord `/users/@me/guilds` 응답의 `owner`/`permissions` 값으로
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import secrets
 import time
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Set
 
 import httpx
 from fastapi import HTTPException, Request
@@ -21,6 +23,51 @@ ADMINISTRATOR = 0x8
 MANAGE_GUILD = 0x20
 # 세션에 저장된 길드 권한을 Discord에서 다시 확인하는 주기(초)
 GUILD_RECHECK_SECONDS = 300
+
+# 세션별로 열린 SSE 스트림. 세션의 재확인이 실패하면 모두 즉시 닫는다.
+_session_streams: Dict[str, Set[asyncio.Event]] = {}
+
+
+def session_key(session: Dict[str, Any]) -> str:
+    """서명된 세션 쿠키 안의 임의 식별자(없으면 만든다)."""
+    sid = session.get("sid")
+    if not sid:
+        sid = secrets.token_urlsafe(16)
+        session["sid"] = sid
+    return sid
+
+
+def recheck_deadline(session: Dict[str, Any]) -> float:
+    """세션의 마지막 성공 확인 시각 기준 다음 재확인 시각(time.time())."""
+    return float(session.get("guilds_checked_at") or 0) + GUILD_RECHECK_SECONDS
+
+
+def register_stream(sid: str) -> asyncio.Event:
+    closed = asyncio.Event()
+    _session_streams.setdefault(sid, set()).add(closed)
+    return closed
+
+
+def unregister_stream(sid: str, closed: asyncio.Event) -> None:
+    streams = _session_streams.get(sid)
+    if streams is not None:
+        streams.discard(closed)
+        if not streams:
+            _session_streams.pop(sid, None)
+
+
+def close_session_streams(sid: Optional[str]) -> None:
+    if not sid:
+        return
+    for closed in _session_streams.pop(sid, set()):
+        closed.set()
+
+
+def _deny(session: Dict[str, Any], status_code: int, detail: str, *, clear: bool) -> HTTPException:
+    close_session_streams(session.get("sid"))
+    if clear:
+        session.clear()
+    return HTTPException(status_code=status_code, detail=detail)
 
 
 def is_manageable(guild: Dict[str, Any]) -> bool:
@@ -82,27 +129,26 @@ async def refresh_session_guilds(
     - 시간 초과·네트워크·기타 오류면 이전 권한을 쓰지 않고 503
     """
     session = request.session
-    checked_at = session.get("guilds_checked_at") or 0
-    if not force and time.time() - checked_at < GUILD_RECHECK_SECONDS:
+    session_key(session)
+    token_data = session.get("token")
+    if not token_data or not token_data.get("access_token"):
+        raise _deny(session, 403, "다시 로그인해 주세요.", clear=True)
+
+    if not force and time.time() < recheck_deadline(session):
         guilds = filter_manageable(session.get("guilds") or [], target_guild_id)
         session["guilds"] = guilds
         return guilds
 
-    token_data = session.get("token")
-    if not token_data or not token_data.get("access_token"):
-        session.clear()
-        raise HTTPException(status_code=403, detail="다시 로그인해 주세요.")
     try:
         guilds = await fetch_manageable_guilds(oauth_client, token_data, target_guild_id)
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 401:
-            session.clear()
-            raise HTTPException(status_code=403, detail="다시 로그인해 주세요.")
+            raise _deny(session, 403, "다시 로그인해 주세요.", clear=True)
         log.warning("Failed to refresh guild permissions: %s", exc)
-        raise HTTPException(status_code=503, detail="Discord 권한 확인에 실패했습니다. 잠시 후 다시 시도해 주세요.")
+        raise _deny(session, 503, "Discord 권한 확인에 실패했습니다. 잠시 후 다시 시도해 주세요.", clear=False)
     except Exception as exc:  # 시간 초과 포함: 오래된 권한으로 계속 진행하지 않는다.
         log.warning("Failed to refresh guild permissions: %r", exc)
-        raise HTTPException(status_code=503, detail="Discord 권한 확인에 실패했습니다. 잠시 후 다시 시도해 주세요.")
+        raise _deny(session, 503, "Discord 권한 확인에 실패했습니다. 잠시 후 다시 시도해 주세요.", clear=False)
     session["guilds"] = guilds
     session["guilds_checked_at"] = time.time()
     return guilds

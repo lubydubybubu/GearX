@@ -4,6 +4,7 @@ import asyncio
 import datetime as dt
 import json
 import logging
+import time
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
@@ -18,7 +19,8 @@ from bot.services.log_service import SpamLogService
 from config import AppConfig
 from web.utils.discord_oauth import DiscordOAuthClient
 from web.utils.event_hub import event_hub
-from web.utils.guild_access import GUILD_RECHECK_SECONDS, fetch_manageable_guilds, find_guild, refresh_session_guilds
+from web.utils import guild_access
+from web.utils.guild_access import fetch_manageable_guilds, find_guild, refresh_session_guilds
 
 router = APIRouter(tags=["dashboard"])
 log = logging.getLogger(__name__)
@@ -135,7 +137,9 @@ async def sse_events(
     if not allowed:
         raise HTTPException(status_code=403, detail="관리 가능한 서버가 없습니다.")
     token_data = dict(request.session.get("token") or {})
-    loop = asyncio.get_running_loop()
+    sid = guild_access.session_key(request.session)
+    # 첫 재확인 시각은 연결 시점이 아니라 세션의 마지막 성공 확인 시각 기준이다.
+    deadline = guild_access.recheck_deadline(request.session)
 
     async def recheck_allowed() -> set[int]:
         # 재확인에 실패하면(토큰 없음, 401, 시간 초과, 기타 오류) 스트림을 닫는다(fail closed).
@@ -149,42 +153,56 @@ async def sse_events(
         return {int(g["id"]) for g in fresh}
 
     async def event_generator():
-        nonlocal allowed
         queue = event_hub.subscribe()
-        next_check = loop.time() + GUILD_RECHECK_SECONDS
+        closed = guild_access.register_stream(sid)
         log.debug("SSE client connected")
+
+        async def still_allowed() -> bool:
+            nonlocal allowed, deadline
+            if closed.is_set():
+                return False
+            if time.time() >= deadline:
+                allowed = await recheck_allowed()
+                if not allowed:
+                    # 같은 세션의 다른 스트림도 함께 닫는다.
+                    guild_access.close_session_streams(sid)
+                    return False
+                deadline = time.time() + guild_access.GUILD_RECHECK_SECONDS
+            return not closed.is_set()
+
         try:
             while True:
                 # Check if client disconnected
                 if await request.is_disconnected():
                     log.debug("SSE client disconnected")
                     break
-                # 권한이 회수되면 연결을 끊는다.
-                if loop.time() >= next_check:
-                    allowed = await recheck_allowed()
-                    next_check = loop.time() + GUILD_RECHECK_SECONDS
-                    if not allowed:
-                        log.info("SSE client lost guild access; closing stream")
-                        break
-                try:
-                    # Wait for message with timeout
-                    message = await asyncio.wait_for(queue.get(), timeout=15.0)
-                    # 대기 중 재확인 시점이 지났다면 전달 전에 다시 확인한다.
-                    if loop.time() >= next_check:
-                        allowed = await recheck_allowed()
-                        next_check = loop.time() + GUILD_RECHECK_SECONDS
-                        if not allowed:
-                            log.info("SSE client lost guild access; closing stream")
-                            break
-                    if _event_guild_id(message) not in allowed:
-                        continue
-                    log.debug("SSE sending message: %s", message[:100])
-                    yield f"data: {message}\n\n"
-                except asyncio.TimeoutError:
-                    # Send heartbeat to keep connection alive
-                    yield ": heartbeat\n\n"
+                # 권한이 회수되었거나 세션 재확인이 실패하면 연결을 끊는다.
+                if not await still_allowed():
+                    log.info("SSE client lost guild access; closing stream")
+                    break
+                wait_for = max(0.0, min(15.0, deadline - time.time()))
+                get_task = asyncio.ensure_future(queue.get())
+                close_task = asyncio.ensure_future(closed.wait())
+                await asyncio.wait({get_task, close_task}, timeout=wait_for, return_when=asyncio.FIRST_COMPLETED)
+                close_task.cancel()
+                if not get_task.done():
+                    get_task.cancel()
+                    if not closed.is_set() and time.time() < deadline:
+                        # Send heartbeat to keep connection alive
+                        yield ": heartbeat\n\n"
+                    continue
+                message = get_task.result()
+                # 전달 직전에도 재확인 시각과 세션 상태를 확인한다.
+                if not await still_allowed():
+                    log.info("SSE client lost guild access; closing stream")
+                    break
+                if _event_guild_id(message) not in allowed:
+                    continue
+                log.debug("SSE sending message: %s", message[:100])
+                yield f"data: {message}\n\n"
         finally:
             event_hub.unsubscribe(queue)
+            guild_access.unregister_stream(sid, closed)
 
     return StreamingResponse(
         event_generator(),
