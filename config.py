@@ -27,7 +27,7 @@ class OAuthConfig:
 class DashboardConfig:
     host: str = "0.0.0.0"
     port: int = 8080
-    session_secret: str = "replace-me"
+    session_secret: str = ""
 
 
 @dataclass(slots=True)
@@ -99,7 +99,7 @@ def load_config() -> AppConfig:
     dashboard_config = DashboardConfig(
         host=os.getenv("DASHBOARD_HOST", "0.0.0.0"),
         port=int(os.getenv("DASHBOARD_PORT", "8080")),
-        session_secret=os.getenv("DASHBOARD_SESSION_SECRET", "replace-me"),
+        session_secret=os.getenv("DASHBOARD_SESSION_SECRET", ""),
     )
 
     database_url = os.getenv("DATABASE_URL", "sqlite:///./spam_guard.sqlite3")

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import logging
+import time
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
 
 from config import AppConfig
 from web.utils.discord_oauth import DiscordOAuthClient, generate_state
+from web.utils.guild_access import filter_manageable
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 log = logging.getLogger(__name__)
@@ -47,11 +49,10 @@ async def callback(
     user = await client.fetch_user(token)
     guilds = await client.fetch_guilds(token)
 
-    if app_config.target_guild_id:
-        target = str(app_config.target_guild_id)
-        guilds = [g for g in guilds if str(g.get("id")) == target]
-        if not guilds:
-            raise HTTPException(status_code=403, detail="지정된 서버에 대한 접근 권한이 없습니다.")
+    # 관리 권한(서버 관리/관리자)이 있는 길드만 세션에 담는다.
+    guilds = filter_manageable(guilds, app_config.target_guild_id)
+    if app_config.target_guild_id and not guilds:
+        raise HTTPException(status_code=403, detail="지정된 서버에 대한 접근 권한이 없습니다.")
 
     request.session["user"] = {
         "id": user["id"],
@@ -60,6 +61,7 @@ async def callback(
         "avatar": user.get("avatar"),
     }
     request.session["guilds"] = guilds
+    request.session["guilds_checked_at"] = time.time()
     request.session["token"] = {
         "access_token": token.access_token,
         "token_type": token.token_type,
